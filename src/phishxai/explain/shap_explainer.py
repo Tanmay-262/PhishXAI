@@ -21,10 +21,10 @@ tolerance and surface failures as test errors.
 from __future__ import annotations
 
 import dataclasses
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
+import pandas as pd
 
 import shap
 
@@ -79,7 +79,9 @@ class PhishShapExplainer:
             sel = np.random.RandomState(seed).choice(
                 background_X.shape[0], background_size, replace=False)
             background_X = background_X[sel]
-        self.bg_scaled = self.scaler.transform(np.asarray(background_X))
+        bg_df = pd.DataFrame(np.asarray(background_X, dtype=float),
+                             columns=self.feature_names)
+        self.bg_scaled = self.scaler.transform(bg_df)
         # Pin the background explicitly: a full-size Independent masker means
         # no internal subsampling RNG, so base values and contributions are
         # bit-identical across processes. For a linear model SHAP is exact:
@@ -107,7 +109,8 @@ class PhishShapExplainer:
         if not np.isfinite(x_row).all():
             raise ValueError("non-finite feature value supplied to SHAP")
 
-        x_scaled = self.scaler.transform(x_row.reshape(1, -1))
+        x_df = pd.DataFrame(x_row.reshape(1, -1), columns=self.feature_names)
+        x_scaled = self.scaler.transform(x_df)
         sv = self.explainer.shap_values(x_scaled)
         # shap_values may return [neg, pos] arrays for a binary classifier.
         if isinstance(sv, (list, tuple)):
@@ -118,7 +121,7 @@ class PhishShapExplainer:
         if not np.isfinite(pos_shap).all():
             raise ValueError("SHAP returned non-finite contributions")
 
-        proba = self.pipeline.predict_proba(x_row.reshape(1, -1))[0]
+        proba = self.pipeline.predict_proba(x_df)[0]
         p_phish = float(proba[self.pos_class])
         verdict = "phishing" if p_phish >= self.threshold else "legitimate"
         dec = float(self.clf.decision_function(x_scaled)[0])

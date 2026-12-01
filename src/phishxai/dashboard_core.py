@@ -6,29 +6,101 @@ modules - nothing is duplicated here.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
+from urllib.parse import urlparse
 
 import numpy as np
+import pandas as pd
 
-from phishxai.features.extractor import FEATURE_NAMES, extract_features_df
+from phishxai.features.extractor import FEATURE_NAMES, FeatureExtractor
 from phishxai.explain import (PhishShapExplainer, group_concepts,
                               load_registry, translate)
+from phishxai.explain.translator import _DISCLAIMER
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = ROOT / "artifacts" / "models"
 DATA = ROOT / "data" / "processed" / "dataset_v1"
 ARTIFACTS = ROOT / "artifacts"
 
-_DEFAKE = re.compile(r"\s+")
+_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*$")
+_ALLOWED_SCHEMES = {"http", "https"}
 
 
 def defang(url: str, max_len: int = 60) -> str:
     """Defang for display: replace dots, truncate. Never clickable/fetchable."""
     out = (url or "").replace(".", "[.]")
     return out if len(out) <= max_len else out[:max_len - 3] + "..."
+
+
+def validate_url_input(url: Optional[str]) -> Tuple[bool, Optional[str], str]:
+    """Validate user-supplied URL input without performing any network I/O.
+
+    Returns (is_valid, error_message, normalized_url).
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return False, "Enter a URL first.", ""
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw):
+        return (False,
+                "Invalid URL: URLs must not contain spaces or control characters.",
+                raw)
+
+    if "://" in raw:
+        scheme_raw, rest = raw.split("://", 1)
+        scheme = scheme_raw.lower()
+        if not scheme:
+            return False, "Invalid URL: missing scheme before '://'.", raw
+        if scheme not in _ALLOWED_SCHEMES:
+            return (False,
+                    f"Unsupported URL scheme ('{scheme}'). Enter an http:// or https:// URL.",
+                    raw)
+        if not rest or rest.startswith("/"):
+            return False, "Invalid URL: missing hostname after scheme.", raw
+        parse_target = raw
+    else:
+        head = raw.split("/", 1)[0]
+        if ":" in head:
+            before_colon = head.split(":", 1)[0]
+            if "." in before_colon:
+                return (False,
+                        "Invalid URL: include http:// or https:// when specifying a port.",
+                        raw)
+            if _SCHEME_RE.match(before_colon):
+                return (False,
+                        f"Unsupported URL scheme ('{before_colon.lower()}'). Enter an http:// or https:// URL.",
+                        raw)
+            return False, "Invalid URL: malformed host or port.", raw
+        parse_target = f"http://{raw}"
+
+    try:
+        parsed = urlparse(parse_target)
+        _ = parsed.port  # validates numeric port range (0..65535)
+        host = parsed.hostname or ""
+    except ValueError:
+        return False, "Invalid URL: malformed host or port number.", raw
+
+    if not host:
+        return False, "Invalid URL: missing a valid hostname.", raw
+
+    try:
+        ipaddress.ip_address(host)
+        return True, None, raw
+    except ValueError:
+        pass
+
+    host_clean = host[:-1] if host.endswith(".") else host
+    labels = host_clean.split(".")
+    if len(labels) < 2 or any(not lbl for lbl in labels):
+        return (False,
+                "Invalid URL: hostname must include a domain and top-level domain (e.g., https://example.com).",
+                raw)
+    if any(any(ch in lbl for ch in ("\\", "<", ">", "\"", "`", "{", "}", "|")) for lbl in labels):
+        return False, "Invalid URL: hostname contains illegal characters.", raw
+    return True, None, raw
 
 
 class MissingArtifactError(Exception):
@@ -47,39 +119,80 @@ class DashboardCore:
                 "Run: .venv\\Scripts\\python scripts\\train_models.py  "
                 "(requires data/raw/ + data/processed/ - see docs/DATASET_PROVENANCE.md).")
         bundle = joblib.load(pkl)
+        if list(bundle.get("feature_names", [])) != FEATURE_NAMES:
+            raise ValueError(
+                "Model bundle feature_names do not match registry.yaml order.")
         self.bundle = bundle
         self.model_name = model_name
         self.threshold = float(bundle["threshold"])
         self.pipeline = bundle["estimator"]
-
-        # SHAP background: full train split (B5-faithful). For the scaled
-        # linear model, the background mean is the zero vector (scaler fit on
-        # train), so a missing data/ falls back to zeros identically.
-        bg = self._background()
-        self.explainer = PhishShapExplainer(bundle, background_X=bg, seed=42)
+        self.extractor = FeatureExtractor()
         self.registry = load_registry()
 
-    def _background(self):
-        import pandas as pd
+        # SHAP background must be the original training distribution (B5-faithful).
+        # Do NOT substitute an unscaled zero vector if train.csv is missing: that
+        # shifts base_value and corrupts feature attributions.
+        bg = self._background()
+        if bg is not None:
+            self.explainer: Optional[PhishShapExplainer] = PhishShapExplainer(
+                bundle, background_X=bg, seed=42)
+            self.shap_unavailable_reason: Optional[str] = None
+        else:
+            self.explainer = None
+            self.shap_unavailable_reason = (
+                "SHAP explanations are unavailable because the original training "
+                "background dataset (data/processed/dataset_v1/train.csv) could "
+                "not be loaded."
+            )
+
+    def _background(self) -> Optional[np.ndarray]:
         train = DATA / "train.csv"
-        if train.exists():
-            urls = list(pd.read_csv(train)["url"])
-            return extract_features_df(urls).to_numpy(dtype=float)
-        return np.zeros((1, len(FEATURE_NAMES)), dtype=float)
+        if not train.exists():
+            return None
+        df = pd.read_csv(train)
+        if "url" not in df.columns or df.empty:
+            return None
+        rows = [self.extractor.extract(u) for u in df["url"]]
+        return pd.DataFrame(rows, columns=FEATURE_NAMES).to_numpy(dtype=float)
 
     # ------------------------------------------------------------------
     def analyze(self, url: str) -> Dict:
         """Full pipeline for one URL: predict + SHAP + translation. No I/O."""
         raw = (url or "").strip()
-        xrow = extract_features_df([raw]).iloc[0].to_numpy(dtype=float)
-        # pipeline classes_: [0=legit, 1=phishing] for this model; use argmax
-        # to be robust rather than hard-coded.
-        pos = int(np.argmax(self.pipeline.classes_))
-        p_phish = float(self.pipeline.predict_proba(xrow.reshape(1, -1))[0, pos])
+        feats = self.extractor.extract(raw)
+        x_df = pd.DataFrame([feats], columns=FEATURE_NAMES)
+        xrow = x_df.iloc[0].to_numpy(dtype=float)
+
+        classes = [int(c) for c in self.pipeline.classes_]
+        if 1 not in classes:
+            raise ValueError(f"positive class 1 not in pipeline.classes_={classes}")
+        pos = classes.index(1)
+        p_phish = float(self.pipeline.predict_proba(x_df)[0, pos])
         verdict = "phishing" if p_phish >= self.threshold else "legitimate"
+        vals = {name: float(feats[name]) for name in FEATURE_NAMES}
+
+        if self.explainer is None:
+            return {
+                "url": raw, "url_defanged": defang(raw),
+                "verdict": verdict, "probability": p_phish,
+                "threshold": self.threshold,
+                "feature_values": vals,
+                "shap_available": False,
+                "shap_unavailable_reason": self.shap_unavailable_reason,
+                "shap": None,
+                "base_value": None,
+                "decision_function": None,
+                "additivity_residual": None,
+                "top_positive": [],
+                "top_negative": [],
+                "sentences": [],
+                "sentence_details": [],
+                "grouped_concepts": [],
+                "coverage": None,
+                "disclaimer": _DISCLAIMER,
+            }
 
         le = self.explainer.explain_one(raw, xrow)
-        vals = dict(zip(FEATURE_NAMES, xrow.tolist()))
         tr = translate(le.feature_names, le.shap.tolist(), verdict,
                        p_phish, self.threshold, top_k=5,
                        registry=self.registry, feature_values=vals)
@@ -89,6 +202,8 @@ class DashboardCore:
             "verdict": verdict, "probability": p_phish,
             "threshold": self.threshold,
             "feature_values": vals,
+            "shap_available": True,
+            "shap_unavailable_reason": None,
             "shap": le.shap.tolist(),
             "base_value": le.base_value,
             "decision_function": le.decision_function,

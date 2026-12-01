@@ -11,12 +11,12 @@ data/
 artifacts/*
 
 # Deploy exception (documented): commit the three files the
- # Streamlit dashboard needs to serve the B4-selected lr_v1 model,
- # so the public repo deploys the exact B7 repro snapshot. All other
- # generated files (rf/xgb bundles, prediction CSVs, data/) stay
- # ignored; raw/processed data with observed phishing URLs is never
- # committed (the dashboard SHAP zero-background fallback is
- # mathematically identical for the scaled linear model).
+# Streamlit dashboard needs to serve the B4-selected lr_v1 model,
+# so the public repo deploys the exact B7 repro snapshot. All other
+# generated files (rf/xgb bundles, prediction CSVs, data/) stay
+# ignored; raw/processed data with observed phishing URLs is never
+# committed (SHAP explanations require the local training background
+# and report an explanation-unavailable notice when data/ is absent).
 !artifacts/models/
 artifacts/models/*
 !artifacts/models/lr_v1.pkl
@@ -24,7 +24,10 @@ artifacts/models/*
 !artifacts/selection_decision.json
 
 
-# OS / editor noise
+# OS / editor noise & local environment secrets
+.env
+.env.*
+!.env.example
 .DS_Store
 Thumbs.db
 *.log

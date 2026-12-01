@@ -2,6 +2,7 @@
 # Run: .venv\Scripts\python -m pytest tests/test_dashboard.py -v
 # These exercise the SAME code Streamlit renders (phishxai.dashboard_core),
 # plus an import check of the app module.
+import importlib.util
 import socket
 import sys
 from pathlib import Path
@@ -14,8 +15,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from phishxai.dashboard_core import DashboardCore, defang  # noqa: E402
-from phishxai.features.extractor import FEATURE_NAMES  # noqa: E402
+import phishxai.dashboard_core as dc_mod  # noqa: E402
+from phishxai.dashboard_core import DashboardCore, defang, validate_url_input  # noqa: E402
+from phishxai.features.extractor import FEATURE_NAMES, extract_features_df  # noqa: E402
 
 
 class DenyNetwork(socket.socket):
@@ -160,3 +162,167 @@ def test_apptest_interaction_analyze():
         str(e.value) for e in at.error)
     assert "phishing" in joined or "legitimate" in joined, \
         "no verdict banner after Analyze click"
+
+
+def test_direct_vs_dashboard_inference_consistency(dc, no_network):
+    bundle = joblib.load(ROOT / "artifacts" / "models" / "lr_v1.pkl")
+    est = bundle["estimator"]
+    thr = float(bundle["threshold"])
+    pos = list(est.classes_).index(1)
+    test_urls = [
+        "https://www.instagram.com/",
+        "https://www.google.com/",
+        "https://www.google.com/search?q=python",
+        "https://docs.python.org/3/",
+        "https://www.amazon.com/",
+        "https://en.wikipedia.org/wiki/Artificial_intelligence",
+        "https://reuters.com/",
+        "https://xsbev-rst-8e7bh3-xc4u8-uqx.pages.dev/send_appeal_request",
+    ]
+    for url in test_urls:
+        x_df = extract_features_df([url])
+        assert list(x_df.columns) == FEATURE_NAMES == bundle["feature_names"]
+        p_direct = float(est.predict_proba(x_df)[0, pos])
+        pred_direct = "phishing" if p_direct >= thr else "legitimate"
+        r = dc.analyze(url)
+        assert abs(r["probability"] - p_direct) < 1e-12
+        assert r["verdict"] == pred_direct
+        assert r["threshold"] == thr
+
+
+def test_validate_url_input_rules():
+    for good in (
+        "https://www.google.com/",
+        "  https://docs.python.org/3/  ",
+        "http://192.168.1.10/login",
+        "example.com/path",
+    ):
+        ok, err, norm = validate_url_input(good)
+        assert ok, f"expected valid for {good!r}, got {err}"
+        assert err is None
+        assert norm == good.strip()
+
+    for bad in (
+        "",
+        "   ",
+        "not a url",
+        "://x",
+        "http://",
+        "javascript:alert(1)",
+        "ftp://example.com/file",
+        "mailto:user@example.com",
+        "example.com:8080/path",
+        "http://example.com:abc/",
+        "localhost",
+    ):
+        ok, err, _ = validate_url_input(bad)
+        assert not ok, f"expected rejection for {bad!r}"
+        assert err
+
+
+def test_shap_unavailable_without_training_background(monkeypatch, tmp_path):
+    monkeypatch.setattr(dc_mod, "DATA", tmp_path)
+    core_no_data = DashboardCore("lr_v1")
+    assert core_no_data.explainer is None
+    assert core_no_data.shap_unavailable_reason
+    r = core_no_data.analyze("https://reuters.com/")
+    assert r["verdict"] == "legitimate"
+    assert 0.0 <= r["probability"] <= 1.0
+    assert r["shap_available"] is False
+    assert r["shap"] is None
+    assert r["base_value"] is None
+    assert r["sentences"] == []
+
+
+def test_shap_background_matches_original_b5(dc):
+    assert dc.explainer is not None
+    assert abs(dc.explainer.base_value - 2.6206833945081485) < 1e-9
+
+
+def test_app_page3_tables_and_confusion_matrix():
+    spec = importlib.util.spec_from_file_location(
+        "streamlit_app_unit", ROOT / "app" / "streamlit_app.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    perf = DashboardCore("lr_v1").performance_data()
+    sel = perf["selection"]
+    vtab, v_na = mod._metrics_table(sel["val_results"], sel["ranking"])
+    assert not v_na
+    assert not vtab.isna().any().any()
+    assert list(vtab["model"]) == ["Logistic Regression", "Random Forest", "XGBoost"]
+    assert list(vtab["model_id"]) == ["lr_v1", "rf_v1", "xgb_v1"]
+
+    ttab, t_na = mod._metrics_table(perf["b4_summary"]["test"], sel["ranking"])
+    assert not t_na
+    assert not ttab.isna().any().any()
+    assert list(ttab["model"]) == ["Logistic Regression", "Random Forest", "XGBoost"]
+
+    # Missing metrics must surface as N/A rather than fabricated numbers
+    partial_tab, p_na = mod._metrics_table({"lr_v1": {"pr_auc": 0.9}}, ["lr_v1"])
+    assert p_na is True
+    assert partial_tab.loc[0, "f1"] == "N/A"
+
+
+def test_apptest_tabs_invalid_rejection_and_stale_state_clear():
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_file(str(ROOT / "app" / "streamlit_app.py"),
+                           default_timeout=90)
+    at.run()
+    assert len(at.exception) == 0
+    # Boot Page 3 tables: val + test DataFrames must contain no NaNs and preserve names
+    assert len(at.dataframe) >= 2
+    vdf = at.dataframe[0].value
+    tdf = at.dataframe[1].value
+    assert not vdf.isna().any().any()
+    assert not tdf.isna().any().any()
+    assert list(vdf["model"]) == ["Logistic Regression", "Random Forest", "XGBoost"]
+    assert list(tdf["model"]) == ["Logistic Regression", "Random Forest", "XGBoost"]
+
+    # Confusion matrix heatmaps (2 on boot): verify axes and row/col cell alignment
+    charts = at.get("plotly_chart")
+    assert len(charts) == 2
+    import base64 as _b64
+    import json as _json
+
+    def _decode_z(z):
+        if isinstance(z, dict) and "bdata" in z:
+            raw = _b64.b64decode(z["bdata"])
+            shape = tuple(int(s) for s in z["shape"].split(","))
+            return np.frombuffer(raw, dtype=np.int8).reshape(shape).tolist()
+        return z
+
+    cm_val = _json.loads(charts[0].proto.spec)["data"][0]
+    assert list(cm_val["x"]) == ["Pred: legitimate", "Pred: phishing"]
+    assert list(cm_val["y"]) == ["Actual: legitimate", "Actual: phishing"]
+    assert _decode_z(cm_val["z"]) == [[27, 1], [0, 33]]  # [[tn, fp], [fn, tp]] for lr_v1 val
+
+    cm_test = _json.loads(charts[1].proto.spec)["data"][0]
+    assert list(cm_test["x"]) == ["Pred: legitimate", "Pred: phishing"]
+    assert list(cm_test["y"]) == ["Actual: legitimate", "Actual: phishing"]
+    assert _decode_z(cm_test["z"]) == [[30, 1], [1, 28]]  # [[tn, fp], [fn, tp]] for lr_v1 test
+
+    # Submit a valid URL, confirm Page 2 renders SHAP explanation
+    at.text_input(key="url_input").set_value("https://reuters.com/")
+    next(b for b in at.button if "Analyze" in b.label).click()
+    at.run()
+    assert len(at.exception) == 0
+    assert any("reuters[.]com" in m.value for m in at.markdown)
+    assert len(at.get("plotly_chart")) == 3  # 1 SHAP bar + 2 CMs
+
+    # Submit invalid input -> must reject and clear stale Page 2 explanation
+    at.text_input(key="url_input").set_value("not a url")
+    next(b for b in at.button if "Analyze" in b.label).click()
+    at.run()
+    assert len(at.exception) == 0
+    assert any("Invalid URL" in e.value for e in at.error)
+    assert not any("reuters[.]com" in m.value for m in at.markdown)
+    assert len(at.get("plotly_chart")) == 2  # SHAP chart cleared
+
+    # Submit empty input -> must reject with warning and keep no stale results
+    at.text_input(key="url_input").set_value("")
+    next(b for b in at.button if "Analyze" in b.label).click()
+    at.run()
+    assert len(at.exception) == 0
+    assert any("Enter a URL first." in w.value for w in at.warning)
+    assert len(at.get("plotly_chart")) == 2
