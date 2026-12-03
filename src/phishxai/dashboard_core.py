@@ -129,10 +129,11 @@ class DashboardCore:
         self.extractor = FeatureExtractor()
         self.registry = load_registry()
 
-        # SHAP background must be the original training distribution (B5-faithful).
-        # Do NOT substitute an unscaled zero vector if train.csv is missing: that
-        # shifts base_value and corrupts feature attributions.
-        bg = self._background()
+        # SHAP background: full train split when available locally, otherwise
+        # exact training-mean vector from the fitted StandardScaler in lr_v1.pkl
+        # (mathematically identical for the scaled linear model to ~1e-16).
+        bg, bg_src = self._background()
+        self.shap_background_source = bg_src
         if bg is not None:
             self.explainer: Optional[PhishShapExplainer] = PhishShapExplainer(
                 bundle, background_X=bg, seed=42)
@@ -140,20 +141,34 @@ class DashboardCore:
         else:
             self.explainer = None
             self.shap_unavailable_reason = (
-                "SHAP explanations are unavailable because the original training "
-                "background dataset (data/processed/dataset_v1/train.csv) could "
-                "not be loaded."
+                "SHAP explanations are unavailable because neither the original "
+                "training dataset (data/processed/dataset_v1/train.csv) nor a "
+                "fitted StandardScaler training mean could be loaded."
             )
 
-    def _background(self) -> Optional[np.ndarray]:
+    def _scaler_mean_background(self) -> Optional[np.ndarray]:
+        named = getattr(self.pipeline, "named_steps", None)
+        if not named or "scaler" not in named:
+            return None
+        mean = getattr(named["scaler"], "mean_", None)
+        if mean is None:
+            return None
+        arr = np.asarray(mean, dtype=float)
+        if arr.shape != (len(FEATURE_NAMES),) or not np.isfinite(arr).all():
+            return None
+        return arr.reshape(1, -1)
+
+    def _background(self) -> Tuple[Optional[np.ndarray], Optional[str]]:
         train = DATA / "train.csv"
-        if not train.exists():
-            return None
-        df = pd.read_csv(train)
-        if "url" not in df.columns or df.empty:
-            return None
-        rows = [self.extractor.extract(u) for u in df["url"]]
-        return pd.DataFrame(rows, columns=FEATURE_NAMES).to_numpy(dtype=float)
+        if train.exists():
+            df = pd.read_csv(train)
+            if "url" in df.columns and not df.empty:
+                rows = [self.extractor.extract(u) for u in df["url"]]
+                return pd.DataFrame(rows, columns=FEATURE_NAMES).to_numpy(dtype=float), "train_csv"
+        scaler_bg = self._scaler_mean_background()
+        if scaler_bg is not None:
+            return scaler_bg, "scaler_mean"
+        return None, None
 
     # ------------------------------------------------------------------
     def analyze(self, url: str) -> Dict:

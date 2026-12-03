@@ -220,12 +220,35 @@ def test_validate_url_input_rules():
         assert err
 
 
-def test_shap_unavailable_without_training_background(monkeypatch, tmp_path):
+def test_shap_scaler_mean_fallback_matches_train_background(dc, monkeypatch, tmp_path):
     monkeypatch.setattr(dc_mod, "DATA", tmp_path)
-    core_no_data = DashboardCore("lr_v1")
-    assert core_no_data.explainer is None
-    assert core_no_data.shap_unavailable_reason
-    r = core_no_data.analyze("https://reuters.com/")
+    core_cloud = DashboardCore("lr_v1")
+    assert core_cloud.explainer is not None
+    assert core_cloud.shap_background_source == "scaler_mean"
+    assert abs(core_cloud.explainer.base_value - dc.explainer.base_value) < 1e-12
+    for url in (
+        "https://reuters.com/",
+        "http://imaginative-bonbon-57d3cd.netlify.app/",
+        "https://veryfied-business-number104.netlify.app/business-center",
+    ):
+        r_local = dc.analyze(url)
+        r_cloud = core_cloud.analyze(url)
+        assert r_cloud["shap_available"] is True
+        assert abs(r_cloud["probability"] - r_local["probability"]) < 1e-12
+        assert np.allclose(r_cloud["shap"], r_local["shap"], atol=1e-12)
+        assert r_cloud["sentences"] == r_local["sentences"]
+        assert r_cloud["additivity_residual"] <= 1e-12
+
+
+def test_shap_unavailable_when_no_train_and_no_scaler_mean(monkeypatch, tmp_path):
+    monkeypatch.setattr(dc_mod, "DATA", tmp_path / "missing_data")
+    monkeypatch.setattr(DashboardCore, "_scaler_mean_background", lambda self: None)
+
+    core_no_bg = DashboardCore("lr_v1")
+    assert core_no_bg.explainer is None
+    assert core_no_bg.shap_background_source is None
+    assert core_no_bg.shap_unavailable_reason
+    r = core_no_bg.analyze("https://reuters.com/")
     assert r["verdict"] == "legitimate"
     assert 0.0 <= r["probability"] <= 1.0
     assert r["shap_available"] is False

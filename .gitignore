@@ -15,8 +15,8 @@ artifacts/*
 # so the public repo deploys the exact B7 repro snapshot. All other
 # generated files (rf/xgb bundles, prediction CSVs, data/) stay
 # ignored; raw/processed data with observed phishing URLs is never
-# committed (SHAP explanations require the local training background
-# and report an explanation-unavailable notice when data/ is absent).
+# committed (when data/ is absent, DashboardCore uses the exact
+# StandardScaler.mean_ training mean inside lr_v1.pkl for SHAP).
 !artifacts/models/
 artifacts/models/*
 !artifacts/models/lr_v1.pkl

@@ -8,6 +8,7 @@ Run:
 
 No network access: submitted URLs are never fetched, visited or resolved.
 """
+import importlib
 import sys
 import time
 from pathlib import Path
@@ -17,7 +18,14 @@ import plotly.express as px
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+SRC = str(ROOT / "src")
+if SRC not in sys.path:
+    sys.path.insert(0, SRC)
+
+import phishxai.dashboard_core as _dc_mod  # noqa: E402
+if not hasattr(_dc_mod, "validate_url_input") or not hasattr(
+        getattr(_dc_mod, "DashboardCore", object), "_scaler_mean_background"):
+    importlib.reload(_dc_mod)
 
 from phishxai.dashboard_core import (DashboardCore, MissingArtifactError,  # noqa: E402
                                      defang, validate_url_input)
@@ -57,7 +65,7 @@ def _metrics_table(results: dict, ordered_ids: list) -> tuple[pd.DataFrame, bool
 
 # ------------------------------------------------------------------ model
 @st.cache_resource
-def core() -> DashboardCore:
+def core(_cache_version: str = "scaler-mean-v1") -> DashboardCore:
     return DashboardCore("lr_v1")  # B4-selected model; do NOT re-select
 
 core_model = None

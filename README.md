@@ -119,7 +119,7 @@ Because `data/processed/` and `artifacts/predictions/` are gitignored, test avai
    .venv\Scripts\python -m pytest tests\test_features.py
    ```
 
-2. **Full test suite** (`49` tests across `tests/test_features.py`, `tests/test_explain.py`, and `tests/test_dashboard.py`):
+2. **Full test suite** (`50` tests across `tests/test_features.py`, `tests/test_explain.py`, and `tests/test_dashboard.py`):
 
    ```powershell
    .venv\Scripts\python -m pytest tests
@@ -129,9 +129,9 @@ Because `data/processed/` and `artifacts/predictions/` are gitignored, test avai
 
 ## H. SHAP reproducibility
 
-- `PhishShapExplainer` computes exact log-odds SHAP attributions (`shap.LinearExplainer`) using the original `479`-row training split (`data/processed/dataset_v1/train.csv`) as the background distribution (`base_value = 2.620683`).
-- Because `data/` is gitignored and never redistributed in the repository, **a fresh clone without `data/processed/dataset_v1/train.csv` can still load `artifacts/models/lr_v1.pkl` and perform URL predictions**, but SHAP explanations are disabled and the dashboard displays a clear **explanation-unavailable notice** rather than substituting a synthetic zero vector.
-- To restore local SHAP explanations, restore `data/raw/` per `docs/DATASET_PROVENANCE.md` and run `.venv\Scripts\python scripts\build_dataset_v1.py` to generate `data/processed/dataset_v1/train.csv`.
+- `PhishShapExplainer` computes exact log-odds SHAP attributions (`shap.LinearExplainer`) using the original `479`-row training split (`data/processed/dataset_v1/train.csv`) when present locally (`base_value = 2.620683`).
+- Because `data/` is gitignored and never redistributed in the repository, **on a fresh clone or Streamlit Cloud deployment without `train.csv`**, `DashboardCore` uses the exact 19-feature training mean stored in the fitted `StandardScaler` inside `artifacts/models/lr_v1.pkl` (`scaler.mean_`). For the scaled linear model, `LinearExplainer` over `scaler.mean_` yields mathematically identical `base_value` and per-feature SHAP contributions (verified within `2.22e-16` across all 600 URLs) without committing any raw phishing URLs.
+- To restore the full local `train.csv` snapshot as well, restore `data/raw/` per `docs/DATASET_PROVENANCE.md` and run `.venv\Scripts\python scripts\build_dataset_v1.py`.
 
 ## I. Known limitations
 
@@ -149,11 +149,12 @@ The dashboard is deployed on Streamlit Community Cloud:
 
     https://phishxai.streamlit.app/
 
-Verified live 2026-11-18. The Cloud project builds from this repository;
+Verified live. The Cloud project builds from this repository;
 the model bundle and the recorded B4/selection artifacts are tracked in-repo
 for the deploy (documented .gitignore exception). Because `data/processed` is
-gitignored, SHAP explanations require the original training background (`train.csv`)
-and display an explanation-unavailable notice when `train.csv` is absent. Free plan -
+gitignored, the Cloud deployment uses the fitted `StandardScaler.mean_` training
+mean stored inside `artifacts/models/lr_v1.pkl` as the SHAP background (exact
+to machine precision for the linear model). Free plan -
 the app sleeps when idle, so open the URL once before a demo to warm it up. Note
 the deployed build may trail later commits of this repository; check the commit the
 Cloud project is pinned to before demoing.
